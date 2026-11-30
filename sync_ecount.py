@@ -10,31 +10,48 @@ import requests
 KST = timezone(timedelta(hours=9))
 
 def get_today_ecount_link():
-    mail = imaplib.IMAP4_SSL("imap.gmail.com")
-    mail.login(os.environ["GMAIL_ADDRESS"], os.environ["GMAIL_APP_PASSWORD"])
-    mail.select("inbox")
+    from email.policy import default
+    from email.utils import parsedate_to_datetime
 
-    today_str = datetime.now(KST).strftime("%d-%b-%Y")
-    _, data = mail.search(None, f'(FROM "ecountnotice@ecount.com" SINCE "{today_str}")')
-    msg_ids = data[0].split()
-    if not msg_ids:
-        raise RuntimeError("오늘 수신된 ECOUNT 메일이 없습니다.")
+    expected_subject = "자동알림_ECOUNT ERP_전일판매데이터"
+    today = datetime.now(KST).date()
+    since = (today - timedelta(days=1)).strftime("%d-%b-%Y")
 
-    _, msg_data = mail.fetch(msg_ids[-1], "(RFC822)")
-    msg = email.message_from_bytes(msg_data[0][1])
+    with imaplib.IMAP4_SSL("imap.gmail.com") as mail:
+        mail.login(os.environ["GMAIL_ADDRESS"], os.environ["GMAIL_APP_PASSWORD"])
+        mail.select("INBOX", readonly=True)
+        status, data = mail.search(None, f'(FROM "ecountnotice@ecount.com" SINCE "{since}")')
+        if status != "OK":
+            raise RuntimeError("Gmail 검색에 실패했습니다.")
 
-    body = ""
-    for part in msg.walk():
-        if part.get_content_type() in ("text/html", "text/plain"):
-            payload = part.get_payload(decode=True)
-            if payload:
-                body += payload.decode(errors="ignore")
+        for msg_id in reversed((data[0] or b"").split()):
+            status, parts = mail.fetch(msg_id, "(BODY.PEEK[])")
+            if status != "OK":
+                raise RuntimeError("Gmail 메일을 읽지 못했습니다.")
+            raw = next((part[1] for part in parts if isinstance(part, tuple)), None)
+            if raw is None:
+                continue
+            message = email.message_from_bytes(raw, policy=default)
+            if str(message["Subject"] or "").strip() != expected_subject:
+                continue
+            try:
+                sent_at = parsedate_to_datetime(str(message["Date"] or ""))
+            except (TypeError, ValueError):
+                continue
+            if sent_at.tzinfo is None or sent_at.astimezone(KST).date() != today:
+                continue
 
-    match = re.search(r"https://l\.ecount\.com/[A-Za-z0-9]+", body)
-    if not match:
-        raise RuntimeError("메일 본문에서 수신문서보기 링크를 찾지 못했습니다.")
-    return match.group(0)
+            body = "\n".join(
+                part.get_content() for part in message.walk()
+                if part.get_content_type() in ("text/plain", "text/html")
+                and part.get_content_disposition() != "attachment"
+            )
+            match = re.search(r"https://l\.ecount\.com/[A-Za-z0-9]+", body)
+            if not match:
+                raise RuntimeError("전일판매 메일에서 수신문서보기 링크를 찾지 못했습니다.")
+            return match.group(0)
 
+    raise RuntimeError("오늘 발송된 전일판매데이터 메일이 없습니다.")
 def fetch_sales_rows(url):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
